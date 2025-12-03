@@ -1,0 +1,390 @@
+From efee28e0e7751b73295023dbe1ccf84a1a84d907 Mon Sep 17 00:00:00 2001
+From: mo <daniel920214@gmail.com>
+Date: Wed, 15 Oct 2025 12:39:16 +0000
+Subject: [PATCH] riscv: add custom syscalls sys_revstr and sys_tempbuf
+
+---
+ arch/riscv/include/uapi/asm/unistd.h     |  18 ++
+ arch/riscv/kernel/Makefile               |   1 +
+ arch/riscv/kernel/compat_syscall_table.c |   2 +-
+ arch/riscv/kernel/os-hw1.c               | 243 +++++++++++++++++++++++
+ arch/riscv/kernel/os-hw1.h               |  11 +
+ arch/riscv/kernel/sys_riscv.c            |   4 +
+ arch/riscv/kernel/syscall_table.c        |   3 +
+ include/uapi/asm-generic/unistd.h        |   6 +-
+ 8 files changed, 286 insertions(+), 2 deletions(-)
+ create mode 100644 arch/riscv/kernel/os-hw1.c
+ create mode 100644 arch/riscv/kernel/os-hw1.h
+
+diff --git a/arch/riscv/include/uapi/asm/unistd.h b/arch/riscv/include/uapi/asm/unistd.h
+index 73d7cdd2e..f1f31fb9f 100644
+--- a/arch/riscv/include/uapi/asm/unistd.h
++++ b/arch/riscv/include/uapi/asm/unistd.h
+@@ -43,3 +43,21 @@
+ #define __NR_riscv_flush_icache (__NR_arch_specific_syscall + 15)
+ #endif
+ __SYSCALL(__NR_riscv_flush_icache, sys_riscv_flush_icache)
++
++/* Allows the instruction cache to be flushed from userspace.  Despite RISC-V
++ * having a direct 'fence.i' instruction available to userspace (which we
++ * can't trap!), that's not actually viable when running on Linux because the
++ * kernel might schedule a process on another hart.  There is no way for
++ * userspace to handle this without invoking the kernel (as it doesn't know the
++ * thread->hart mappings), so we've defined a RISC-V specific system call to
++ * flush the instruction cache.
++ *
++ * __NR_riscv_flush_icache is defined to flush the instruction cache over an
++ * address range, with the flush applying to either all threads or just the
++ * caller.  We don't currently do anything with the address range, that's just
++ * in there for forwards compatibility.
++ */
++#ifndef __NR_riscv_flush_icache
++#define __NR_riscv_flush_icache (__NR_arch_specific_syscall + 15)
++#endif
++__SYSCALL(__NR_riscv_flush_icache, sys_riscv_flush_icache)
+diff --git a/arch/riscv/kernel/Makefile b/arch/riscv/kernel/Makefile
+index db6e4b129..53e38e653 100644
+--- a/arch/riscv/kernel/Makefile
++++ b/arch/riscv/kernel/Makefile
+@@ -51,6 +51,7 @@ obj-y	+= stacktrace.o
+ obj-y	+= cacheinfo.o
+ obj-y	+= patch.o
+ obj-y	+= probes/
++obj-y	+= os-hw1.o
+ obj-$(CONFIG_MMU) += vdso.o vdso/
+ 
+ obj-$(CONFIG_RISCV_M_MODE)	+= traps_misaligned.o
+diff --git a/arch/riscv/kernel/compat_syscall_table.c b/arch/riscv/kernel/compat_syscall_table.c
+index 651f2b009..8cee483c0 100644
+--- a/arch/riscv/kernel/compat_syscall_table.c
++++ b/arch/riscv/kernel/compat_syscall_table.c
+@@ -7,7 +7,7 @@
+ #include <asm-generic/mman-common.h>
+ #include <asm-generic/syscalls.h>
+ #include <asm/syscall.h>
+-
++#include "os-hw1.h"
+ #undef __SYSCALL
+ #define __SYSCALL(nr, call)      [nr] = (call),
+ 
+diff --git a/arch/riscv/kernel/os-hw1.c b/arch/riscv/kernel/os-hw1.c
+new file mode 100644
+index 000000000..1408a0988
+--- /dev/null
++++ b/arch/riscv/kernel/os-hw1.c
+@@ -0,0 +1,243 @@
++// Filename: linux/arch/riscv/kernel/my_syscalls.c
++
++#include <linux/syscalls.h>
++#include <linux/kernel.h>
++#include <linux/uaccess.h> // copy_from_user, copy_to_user, strncpy_from_user
++#include <linux/string.h>  
++#include <linux/slab.h>    // kmalloc, kfree
++#include <linux/list.h>    // for sys_tempbuf
++#include <linux/spinlock.h> // for sys_tempbuf spinlock
++#include <linux/errno.h>    // for -ENOENT error code
++#include <linux/module.h>   // ensures complete kernel compilation environment
++
++// =========================================================================
++// Structures and Global Variables for sys_tempbuf
++// =========================================================================
++
++// Mode definitions
++#define MODE_PRINT 0
++#define MODE_ADD 1
++#define MODE_REMOVE 2
++
++// Internal kernel data structure to store user-passed strings
++struct tempbuf_record {
++    struct list_head list; // Linked list node
++    char *data;            // Pointer to the stored string data (includes null terminator)
++    size_t size;           // String length (excluding null terminator)
++};
++
++// Head of the internal kernel linked list
++static LIST_HEAD(tempbuf_list);
++
++// Spinlock to protect linked list operations
++static DEFINE_SPINLOCK(tempbuf_lock);
++
++// =========================================================================
++// 1. sys_revstr implementation (__NR_revstr = 451)
++// =========================================================================
++
++/*
++ * Implements sys_revstr: reverses the string passed from userspace.
++ * Parameters: user_str (userspace string pointer), n (string length, excluding null terminator)
++ */
++asmlinkage long sys_revstr(char __user *user_str, size_t n)
++{
++    char *kbuf;
++    long ret = 0;
++    size_t actual_len;
++    size_t len_to_rev;
++    int i;
++
++    // Basic validity check
++    if (n == 0)
++        return 0;
++
++    // 1. Allocate buffer in kernel space (n + 1: includes null terminator)
++    kbuf = kmalloc(n + 1, GFP_KERNEL);
++    if (!kbuf)
++        return -ENOMEM; 
++    
++    // 2. Copy from userspace to kernel space
++    // strncpy_from_user copies up to n bytes and ensures kbuf[n] is '\0'
++    actual_len = strncpy_from_user(kbuf, user_str, n + 1);
++
++    if (actual_len < 0) {
++        ret = actual_len; // -EFAULT or other error
++        goto free_kbuf;
++    }
++
++    // Print the original string to the kernel log as required
++    pr_info("The origin string: %s\n", kbuf);
++    
++    // 3. Kernel logic: reverse the string in place
++    // The length to reverse is the actual copied length (including null) minus 1
++    len_to_rev = actual_len; 
++    for (i = 0; i < len_to_rev / 2; i++) {
++        char temp = kbuf[i];
++        kbuf[i] = kbuf[len_to_rev - 1 - i];
++        kbuf[len_to_rev - 1 - i] = temp;
++    }
++
++    // Print the reversed string to the kernel log as required
++    pr_info("The reversed string: %s\n", kbuf);
++    
++    // 4. Copy the result back to userspace
++    // Copy n+1 length (includes the null terminator)
++    if (copy_to_user(user_str, kbuf, n + 1)) {
++        ret = -EFAULT;
++        goto free_kbuf;
++    }
++
++    ret = 0; // Return 0 on success
++    
++free_kbuf:
++    kfree(kbuf);
++    return ret;
++}
++
++
++// =========================================================================
++// 2. sys_tempbuf implementation (__NR_tempbuf = 452)
++// =========================================================================
++
++/*
++ * Implements sys_tempbuf: manages an internal list of strings in the kernel.
++ * Parameters: mode (operation mode), data (userspace pointer), size (data length)
++ */
++asmlinkage long sys_tempbuf(int mode, void __user *data, size_t size)
++{
++    long ret = 0;
++    struct tempbuf_record *new_rec, *curr, *target = NULL;
++    char *kdata = NULL;
++    size_t kdata_len = 0; // Total buffer size for kdata (includes null)
++    
++    // 1. Handle invalid argument check (data == NULL / size == 0)
++    if (!data || size == 0)
++        return -EFAULT;
++
++    // 2. Handle string copy required for ADD and REMOVE modes
++    if (mode == MODE_ADD || mode == MODE_REMOVE) {
++        kdata_len = size + 1; // Must include null terminator
++        kdata = kmalloc(kdata_len, GFP_KERNEL);
++        if (!kdata)
++            return -ENOMEM;
++        
++        // Safely copy string from userspace
++        if (strncpy_from_user(kdata, data, kdata_len) < 0) {
++            ret = -EFAULT;
++            kfree(kdata);
++            return ret;
++        }
++        // Ensure the size used is the actual string length (excluding null)
++        size = strnlen(kdata, size); 
++    }
++
++    // 3. Handle mode logic (locking required to protect the linked list)
++    spin_lock(&tempbuf_lock);
++
++    switch (mode) {
++    case MODE_ADD:
++        // a. Create new record node
++        new_rec = kmalloc(sizeof(*new_rec), GFP_ATOMIC);
++        if (!new_rec) {
++            ret = -ENOMEM;
++            goto unlock_and_free;
++        }
++
++        // b. Populate and add to the linked list
++        new_rec->data = kdata; // kdata holds the copied string
++        new_rec->size = size;
++        list_add_tail(&new_rec->list, &tempbuf_list);
++
++        pr_info("[tempbuf] Added: %s\n", kdata);
++        kdata = NULL; // Data ownership transferred to new_rec
++        ret = 0;
++        break;
++
++    case MODE_REMOVE:
++        // a. Iterate the list, search for the first match
++        list_for_each_entry(curr, &tempbuf_list, list) {
++            if (curr->size == size && strncmp(curr->data, kdata, size) == 0) {
++                target = curr;
++                break;
++            }
++        }
++        
++        // b. If target is found, remove it
++        if (target) {
++            list_del(&target->list);
++            pr_info("[tempbuf] Removed: %s\n", kdata);
++            kfree(target->data); // Free string buffer
++            kfree(target);       // Free record node
++            ret = 0;
++        } else {
++            // c. Not found
++            ret = -ENOENT;
++        }
++        break;
++
++    case MODE_PRINT:
++        {
++            char *pbuf;
++            size_t current_len = 0;
++            // Max copy length is min(user_size, 512)
++            const size_t max_copy = min_t(size_t, size, 512); 
++            
++            // a. Allocate buffer in kernel space to build the output string
++            pbuf = kmalloc(513, GFP_ATOMIC);
++            if (!pbuf) {
++                ret = -ENOMEM;
++                goto unlock; 
++            }
++            pbuf[0] = '\0';
++
++            // b. Iterate the list and concatenate all strings
++            list_for_each_entry(curr, &tempbuf_list, list) {
++                // Prepend space if not the first element (and there's room)
++                if (current_len > 0 && current_len < max_copy) {
++                    pbuf[current_len++] = ' ';
++                    pbuf[current_len] = '\0';
++                }
++
++                // Copy string (ensure not exceeding maximum limit)
++                if (current_len < max_copy) {
++                    size_t copy_len = min_t(size_t, curr->size, max_copy - current_len);
++                    memcpy(pbuf + current_len, curr->data, copy_len);
++                    current_len += copy_len;
++                    pbuf[current_len] = '\0';
++                }
++            }
++
++            // c. Print result to kernel log
++            pr_info("[tempbuf] %s\n", pbuf);
++            
++            // d. Copy result back to userspace
++            // copy_to_user copies string content, put_user adds null terminator
++            if (copy_to_user(data, pbuf, current_len) || 
++                put_user('\0', (char __user *)data + current_len)) {
++                ret = -EFAULT;
++            } else {
++                ret = current_len; // Return the number of characters copied (excluding '\0')
++            }
++
++            kfree(pbuf);
++        }
++        break;
++
++    default:
++        ret = -EINVAL; // Invalid mode
++        break;
++    }
++
++unlock_and_free:
++    spin_unlock(&tempbuf_lock);
++    if (kdata)
++        kfree(kdata); 
++
++unlock:
++    // If ENOMEM happened in PRINT mode, unlock before returning
++    if (mode == MODE_PRINT && ret == -ENOMEM) {
++        spin_unlock(&tempbuf_lock);
++    }
++    return ret;
++}
+diff --git a/arch/riscv/kernel/os-hw1.h b/arch/riscv/kernel/os-hw1.h
+new file mode 100644
+index 000000000..0bb06d8b2
+--- /dev/null
++++ b/arch/riscv/kernel/os-hw1.h
+@@ -0,0 +1,11 @@
++#ifndef _LINUX_MY_SYSCALLS_H
++#define _LINUX_MY_SYSCALLS_H
++
++#include <linux/linkage.h>
++#include <linux/types.h>
++
++asmlinkage long sys_revstr(char __user *user_str, size_t n);
++
++asmlinkage long sys_tempbuf(int mode, void __user *data, size_t size);
++
++#endif
+diff --git a/arch/riscv/kernel/sys_riscv.c b/arch/riscv/kernel/sys_riscv.c
+index 5d3f2fbeb..b20641321 100644
+--- a/arch/riscv/kernel/sys_riscv.c
++++ b/arch/riscv/kernel/sys_riscv.c
+@@ -9,6 +9,10 @@
+ #include <asm/unistd.h>
+ #include <asm/cacheflush.h>
+ #include <asm-generic/mman-common.h>
++#include <linux/kernel.h>
++#include <linux/uaccess.h>
++#include <linux/string.h>
++#include <linux/slab.h>
+ 
+ static long riscv_sys_mmap(unsigned long addr, unsigned long len,
+ 			   unsigned long prot, unsigned long flags,
+diff --git a/arch/riscv/kernel/syscall_table.c b/arch/riscv/kernel/syscall_table.c
+index 44b1420a2..bf4c2d4a4 100644
+--- a/arch/riscv/kernel/syscall_table.c
++++ b/arch/riscv/kernel/syscall_table.c
+@@ -8,11 +8,14 @@
+ #include <linux/syscalls.h>
+ #include <asm-generic/syscalls.h>
+ #include <asm/syscall.h>
++#include "os-hw1.h"
+ 
+ #undef __SYSCALL
+ #define __SYSCALL(nr, call)	[nr] = (call),
+ 
+ void * const sys_call_table[__NR_syscalls] = {
+ 	[0 ... __NR_syscalls - 1] = sys_ni_syscall,
++	[451] = sys_revstr,
++	[452] = sys_tempbuf,
+ #include <asm/unistd.h>
+ };
+diff --git a/include/uapi/asm-generic/unistd.h b/include/uapi/asm-generic/unistd.h
+index 45fa180cc..76d72f5bc 100644
+--- a/include/uapi/asm-generic/unistd.h
++++ b/include/uapi/asm-generic/unistd.h
+@@ -886,8 +886,12 @@ __SYSCALL(__NR_futex_waitv, sys_futex_waitv)
+ #define __NR_set_mempolicy_home_node 450
+ __SYSCALL(__NR_set_mempolicy_home_node, sys_set_mempolicy_home_node)
+ 
++#define __NR_revstr 451
++
++#define __NR_tempbuf 452
++
+ #undef __NR_syscalls
+-#define __NR_syscalls 451
++#define __NR_syscalls 453
+ 
+ /*
+  * 32 bit systems traditionally used different
+-- 
+2.43.0
+
