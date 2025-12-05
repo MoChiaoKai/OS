@@ -6,7 +6,8 @@
 #include <linux/slab.h>   
 #include <linux/mutex.h>    
 #include <linux/sched/signal.h>
-#include <linux/jiffies.h>   
+#include <linux/time.h>
+#include <linux/time_namespace.h>
 #include <linux/kernel.h>   
 #include <linux/utsname.h>    
 #include <linux/mm.h>        
@@ -76,7 +77,7 @@ static const char *kfetch_logo[] = {
     "       <>  |        ",
     "      / --- \\       ",
     "     ( |   | )      ",
-    "   |\\\\__)__(_//|    ",
+    "   |\\\\_)__(_//|     ",
     "  <__)------(__>    ",
     NULL
 };
@@ -94,7 +95,7 @@ static int calculate_thread_num(void){
 
 
 static int kfetch_open(struct inode *inode, struct file *file){
-    mutex_lock(&kfetch_mutex)
+    mutex_lock(&kfetch_mutex);
 
     pr_info("%s: Device open\n", DEVICE_NAME);
     return 0;
@@ -143,8 +144,10 @@ static ssize_t kfetch_read(struct file *filp, char __user *buf, size_t len, loff
     }
 
     if (kfetch_mask & KFETCH_UPTIME){
-        unsigned long uptime_seconds = jiffies / HZ;
-        unsigned int uptime_minutes = (unsigned int)(uptime_seconds / 60);
+        struct timespec64 uptime;
+        ktime_get_boottime_ts64(&uptime);
+        unsigned long uptime_second = uptime.tv_sec;
+        unsigned int uptime_minutes = (unsigned int)(uptime_second / 60);
 
         snprintf(info_lines[5], 80, "%s%u mins", info_labels[5], uptime_minutes);
     }
@@ -154,8 +157,8 @@ static ssize_t kfetch_read(struct file *filp, char __user *buf, size_t len, loff
         2, 
         1, 
         3, 
-        5, 
-        4  
+        4, 
+        5  
     };
 
     const unsigned int required_bit_for_data[KFETCH_NUM_INFO] = { 
@@ -163,8 +166,8 @@ static ssize_t kfetch_read(struct file *filp, char __user *buf, size_t len, loff
         KFETCH_CPU_MODEL, // Line 1: 檢查 Model 的位元
         KFETCH_NUM_CPUS,  // Line 2: 檢查 Num 的位元
         KFETCH_MEM,
-        KFETCH_UPTIME,
-        KFETCH_NUM_PROCS
+        KFETCH_NUM_PROCS,
+        KFETCH_UPTIME
     };
 
     int active_info_indices[KFETCH_NUM_INFO];
@@ -175,7 +178,7 @@ static ssize_t kfetch_read(struct file *filp, char __user *buf, size_t len, loff
         unsigned int bit_to_check = required_bit_for_data[i];
 
         if (current_mask & bit_to_check) {
-             active_info_indices[active_count++] = info_order_map[i];
+            active_info_indices[active_count++] = info_order_map[i];
         }
     }
 
